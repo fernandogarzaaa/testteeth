@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+- **An interrupted cargo-mutants run was graded as if it had finished.** When cargo-mutants stopped with an exit code
+  other than 0, 2, 3 (or 4, a failing baseline), testteeth graded the partial `outcomes.json` and could print
+  `PASS` for a run that tested fewer than half the mutants. It now fails with an engine error that says how many
+  mutants were tested out of how many, and prints the last lines of cargo-mutants' output and `debug.log` so the
+  cause is kept.
+
 ## 0.3.0 - 2026-11-13
 
 A correctness release from an audit of 0.2.0. If your project uses pytest-cov or pytest-xdist, earlier versions

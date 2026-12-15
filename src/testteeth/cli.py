@@ -134,7 +134,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     except (EngineError, GitError) as exc:
         print(f"testteeth: {exc}", file=sys.stderr)
         if isinstance(exc, EngineCrashed) and exc.output and str(exc).count("\n") < 3:
-            print(tail_text(exc.output), file=sys.stderr)
+            print(tail_text(exc.output, 60), file=sys.stderr)
         return EXIT_ERROR
 
     if args.command == "run":
