@@ -40,8 +40,9 @@ def project(tmp_path: Path) -> Path:
 
 class FakeCargoMutants:
     def __init__(self, data: dict | str | None = None, returncode: int = 2, output: str = "",
-                 baseline_log: str = "") -> None:
+                 baseline_log: str = "", files: dict[str, str] | None = None) -> None:
         self.data = outcomes() if data is None else data
+        self.files = files or {}
         self.returncode = returncode
         self.output = output
         self.baseline_log = baseline_log
@@ -60,6 +61,8 @@ class FakeCargoMutants:
         if self.data != "":
             text = self.data if isinstance(self.data, str) else json.dumps(self.data)
             (out / "outcomes.json").write_text(text)
+        for name, text in self.files.items():
+            (out / name).write_text(text)
         return SuiteRun(self.returncode, 2.0, self.output)
 
 
@@ -234,8 +237,64 @@ def test_baseline_failure_from_outcomes(monkeypatch, project):
 def test_engine_crash(monkeypatch, project):
     monkeypatch.setattr(rs, "run_engine", FakeCargoMutants(data="", returncode=70, output="thread 'main' panicked"))
     monkeypatch.setattr(rs, "check_installed", lambda: "cargo")
-    with pytest.raises(EngineCrashed, match="exited with code 70"):
+    with pytest.raises(EngineCrashed, match="exited with code 70 without writing outcomes.json"):
         grade_project(load_settings(project))
+
+
+def interrupted_run() -> FakeCargoMutants:
+    """cargo-mutants stopped with exit 1 after two mutants, leaving an outcomes.json that looks complete."""
+    full = outcomes()
+    mutants = [o for o in full["outcomes"] if o["scenario"] != "Baseline"]
+    partial = copy.deepcopy(full)
+    partial["outcomes"] = [o for o in full["outcomes"] if o["scenario"] == "Baseline"] + mutants[:2]
+    listed = json.dumps([o["scenario"]["Mutant"] for o in mutants])
+    return FakeCargoMutants(
+        data=partial,
+        returncode=1,
+        output="Error: copy source tree to build dir: No space left on device (os error 28)",
+        files={"mutants.json": listed, "debug.log": "INFO start\nERROR build dir copy failed: os error 28\n"},
+    )
+
+
+def test_partial_run_with_exit_1_fails_instead_of_grading(monkeypatch, project):
+    runner = interrupted_run()
+    total = len(json.loads(runner.files["mutants.json"]))
+    monkeypatch.setattr(rs, "run_engine", runner)
+    monkeypatch.setattr(rs, "check_installed", lambda: "cargo")
+    with pytest.raises(EngineCrashed, match=f"exited with code 1 after testing 2 of {total} mutants") as err:
+        grade_project(load_settings(project))
+    assert "No space left on device" in err.value.output
+    assert "ERROR build dir copy failed" in err.value.output
+
+
+@pytest.mark.parametrize("data", ["{not json", {"outcomes": "not a list"}])
+def test_partial_run_without_readable_counts_still_fails(monkeypatch, project, data):
+    runner = FakeCargoMutants(data=data, returncode=1, output="Error: interrupted")
+    monkeypatch.setattr(rs, "run_engine", runner)
+    monkeypatch.setattr(rs, "check_installed", lambda: "cargo")
+    with pytest.raises(EngineCrashed, match=r"exited with code 1 after testing \? of \? mutants") as err:
+        grade_project(load_settings(project))
+    assert "Error: interrupted" in err.value.output and "debug.log" not in err.value.output
+
+
+@pytest.mark.parametrize("code", [2, 3])
+def test_missed_and_timeout_exit_codes_still_grade(monkeypatch, project, code):
+    monkeypatch.setattr(rs, "run_engine", FakeCargoMutants(returncode=code))
+    monkeypatch.setattr(rs, "check_installed", lambda: "cargo")
+    report = grade_project(load_settings(project))
+    assert report.mutants and not any("exited with code" in n for n in report.notes)
+
+
+def test_cli_fails_the_gate_and_prints_the_cause_on_a_partial_run(project, monkeypatch, capsys):
+    monkeypatch.setattr(rs, "run_engine", interrupted_run())
+    monkeypatch.setattr(rs, "check_installed", lambda: "cargo")
+    monkeypatch.chdir(project)
+    assert cli.main(["run", "-q", "--fail-under", "0"]) == cli.EXIT_ERROR
+    captured = capsys.readouterr()
+    assert "Mutation score" not in captured.out
+    assert "exited with code 1" in captured.err
+    assert "No space left on device" in captured.err
+    assert "ERROR build dir copy failed" in captured.err
 
 
 def test_invalid_outcomes_json(monkeypatch, project):
@@ -250,14 +309,6 @@ def test_nothing_to_mutate(monkeypatch, project):
     monkeypatch.setattr(rs, "check_installed", lambda: "cargo")
     report = grade_project(load_settings(project))
     assert report.total == 0 and "nothing to mutate" in report.notes[-1]
-
-
-def test_unexpected_exit_code_with_outcomes_is_noted(monkeypatch, project):
-    data = copy.deepcopy(outcomes())
-    monkeypatch.setattr(rs, "run_engine", FakeCargoMutants(data=data, returncode=1))
-    monkeypatch.setattr(rs, "check_installed", lambda: "cargo")
-    report = grade_project(load_settings(project))
-    assert report.total == 54 and any("exited with code 1" in n for n in report.notes)
 
 
 def test_missing_cargo_toml(project, fake):

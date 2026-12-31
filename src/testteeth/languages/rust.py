@@ -44,6 +44,10 @@ ENGINE_NAME = "cargo-mutants"
 INSTALL_HINT = "cargo install --locked cargo-mutants   (or: cargo binstall cargo-mutants)"
 STATUS = {"CaughtMutant": KILLED, "MissedMutant": SURVIVED, "Timeout": TIMEOUT}
 EXCLUDED_STATUSES = frozenset({"Unviable"})
+#: cargo-mutants exit codes for a run that tested every mutant: clean, mutants missed, mutants timed out.
+FINISHED_EXIT_CODES = (0, 2, 3)
+#: cargo-mutants exit code for a failing baseline; reported as BaselineFailed, not as a partial run.
+BASELINE_FAILED_EXIT_CODE = 4
 COMPARISON = frozenset({"==", "!=", "<", ">", "<=", ">="})
 BOOLEAN = frozenset({"&&", "||"})
 EXCLUDE = (*DEFAULT_EXCLUDE, "target", "mutants.out", "mutants.out.old")
@@ -148,6 +152,29 @@ def parse_outcomes(data: Any, root: Path) -> tuple[list[Mutant], int, dict[str, 
             mutant.exception = "Err"
         mutants.append(mutant)
     return mutants, excluded, baseline
+
+
+def partial_run(returncode: int, output: str, out_dir: Path) -> EngineCrashed:
+    """A run that stopped early left an incomplete outcomes.json, so grading it would score a sample as the whole."""
+    tested = total = "?"
+    try:
+        tested = str(sum(1 for o in json.loads((out_dir / "outcomes.json").read_text(encoding="utf-8"))["outcomes"]
+                         if o.get("scenario") != "Baseline"))
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        pass
+    try:
+        total = str(len(json.loads((out_dir / "mutants.json").read_text(encoding="utf-8"))))
+    except (OSError, ValueError, TypeError):
+        pass
+    debug_log = read_text(out_dir / "debug.log") or ""
+    details = f"--- {ENGINE_NAME} output (last 30 lines) ---\n{tail(output, 30)}"
+    if debug_log.strip():
+        details = f"--- {ENGINE_NAME} debug.log (last 20 lines) ---\n{tail(debug_log, 20)}\n{details}"
+    return EngineCrashed(
+        f"{ENGINE_NAME} exited with code {returncode} after testing {tested} of {total} mutants; "
+        "the run did not finish, so there is no score",
+        details,
+    )
 
 
 def find_cargo() -> str | None:
@@ -262,7 +289,7 @@ class CargoMutantsAdapter:
             baseline_log = tmpdir / "mutants.out" / "log" / "baseline.log"
             baseline_text = read_text(baseline_log) or ""
             if not outcomes_path.is_file():
-                if run.returncode == 4 or re.search(r"baseline.*fail|FAILED.*baseline", run.output, re.I):
+                if run.returncode == BASELINE_FAILED_EXIT_CODE or re.search(r"baseline.*fail|FAILED.*baseline", run.output, re.I):
                     raise BaselineFailed(
                         f"the test suite fails before any mutation ({ENGINE_NAME} baseline); fix it first",
                         baseline_text or run.output,
@@ -275,6 +302,8 @@ class CargoMutantsAdapter:
                     f"{tail(run.output, 15)}",
                     run.output,
                 )
+            if run.returncode not in (*FINISHED_EXIT_CODES, BASELINE_FAILED_EXIT_CODE):
+                raise partial_run(run.returncode, run.output, tmpdir / "mutants.out")
             try:
                 data = json.loads(outcomes_path.read_text(encoding="utf-8"))
             except ValueError as exc:
@@ -291,8 +320,6 @@ class CargoMutantsAdapter:
             report.baseline_seconds = sum(
                 float(p.get("duration", 0.0)) for p in baseline.get("phase_results", []) if isinstance(p, dict)
             )
-        if run.returncode not in (0, 2, 3):
-            report.notes.append(f"{ENGINE_NAME} exited with code {run.returncode} but wrote outcomes.json")
         report.mutants = mutants
         report.excluded = excluded
         if excluded:
